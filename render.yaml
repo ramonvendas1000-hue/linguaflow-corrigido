@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: linguaflow
+    env: node
+    region: oregon
+    plan: free
+    buildCommand: npm install && npx tsc
+    startCommand: NODE_ENV=production npm start
+    envVars:
+      - key: DEEPL_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
