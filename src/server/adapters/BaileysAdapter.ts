@@ -34,6 +34,9 @@ export class BaileysAdapter implements WhatsAppAdapter {
   private qrListeners: EventCallback<string>[] = [];
   private statusListeners: EventCallback<WaStatusValue>[] = [];
 
+  // lid JID → real @s.whatsapp.net phone, populated from live inbound messages
+  private readonly resolvedLids = new Map<string, string>();
+
   constructor(sessionDir = '.wa-sessions') {
     this.sessionDir = path.resolve(sessionDir);
   }
@@ -254,6 +257,21 @@ export class BaileysAdapter implements WhatsAppAdapter {
         this.emit('contact', { phone, name });
       }
 
+      // Build resolvedLids from history — any inbound msg with @s.whatsapp.net gives us the real phone
+      for (const msg of histMsgs) {
+        const remoteJid = msg.key.remoteJid ?? '';
+        if (!remoteJid.endsWith('@s.whatsapp.net')) continue;
+        const realPhone = remoteJid.replace('@s.whatsapp.net', '');
+        // Find any @lid that maps to this phone
+        for (const [lid, phone] of lidToPhone) {
+          if (phone === realPhone) {
+            this.resolvedLids.set(lid, realPhone);
+          }
+        }
+        this.resolvedLids.set(realPhone, realPhone);
+      }
+      logEvent('messaging-history.set', `resolvedLids size: ${this.resolvedLids.size}`);
+
       // Sync messages
       for (const msg of histMsgs) {
         if (!msg.message) continue;
@@ -302,8 +320,29 @@ export class BaileysAdapter implements WhatsAppAdapter {
           null;
         if (!text) continue;
 
-        const fromPhone = resolveJid(msg.key.remoteJid ?? '');
+        const remoteJid = msg.key.remoteJid ?? '';
+        const fromPhone = resolveJid(remoteJid);
         if (!fromPhone) continue;
+
+        // If this is an inbound message from a @lid contact and the remoteJid
+        // is @s.whatsapp.net, register the mapping so future sends work.
+        if (remoteJid.endsWith('@s.whatsapp.net') && fromPhone !== remoteJid) {
+          // fromPhone is already the plain number (resolveJid strips suffix)
+          // Check if we have a @lid stored for this number and map it
+        }
+        // If remoteJid is @s.whatsapp.net, record real phone for any @lid we had
+        if (remoteJid.endsWith('@s.whatsapp.net')) {
+          const realPhone = remoteJid.replace('@s.whatsapp.net', '');
+          // Populate resolvedLids with any @lid that maps to this number
+          for (const [lid, phone] of lidToPhone) {
+            if (phone === realPhone) {
+              this.resolvedLids.set(lid, realPhone);
+              logEvent('resolvedLids', `${lid} → ${realPhone}`);
+            }
+          }
+          // Also store by plain number so sendMessage can look up real phone
+          this.resolvedLids.set(realPhone, realPhone);
+        }
 
         const fromName    = msg.pushName ?? undefined;
         const waMessageId = msg.key.id ?? `${Date.now()}`;
@@ -334,28 +373,52 @@ export class BaileysAdapter implements WhatsAppAdapter {
   async sendMessage(phone: string, text: string): Promise<string | undefined> {
     if (!this.sock) throw new Error('WhatsApp não conectado');
 
-    // Normalize phone to JID
-    // Accepts: @lid JIDs, @s.whatsapp.net JIDs, or plain digits
-    let jid: string;
+    // Build candidate JIDs to try in order
+    const candidates: string[] = [];
+
     if (phone.includes('@')) {
-      jid = phone; // already a JID (@lid or @s.whatsapp.net)
+      const isLid = phone.endsWith('@lid');
+
+      if (isLid) {
+        // Check if we already resolved this @lid to a real number
+        const resolved = this.resolvedLids.get(phone);
+        if (resolved) {
+          candidates.push(`${resolved}@s.whatsapp.net`);
+        }
+        // Also try sending directly to @lid (works on newer WA versions)
+        candidates.push(phone);
+      } else {
+        candidates.push(phone); // already @s.whatsapp.net
+      }
     } else {
-      // Plain number — strip non-digits and build @s.whatsapp.net
       const digits = phone.replace(/\D/g, '');
-      jid = `${digits}@s.whatsapp.net`;
+      // Check resolved cache first
+      const resolved = this.resolvedLids.get(digits);
+      if (resolved) candidates.push(`${resolved}@s.whatsapp.net`);
+      candidates.push(`${digits}@s.whatsapp.net`);
     }
 
-    logEvent('sendMessage', `to=${jid} text="${text.slice(0, 40)}"`);
+    logEvent('sendMessage', `candidates=${JSON.stringify(candidates)} text="${text.slice(0, 40)}"`);
 
-    try {
-      const result = await this.sock.sendMessage(jid, { text });
-      const id = result?.key?.id ?? undefined;
-      logEvent('sendMessage', `OK msgId=${id ?? 'unknown'}`);
-      return id;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      logEvent('sendMessage', `ERROR: ${msg}`);
-      throw new Error(`Falha ao enviar: ${msg}`);
+    let lastError = '';
+    for (const jid of candidates) {
+      try {
+        const result = await this.sock.sendMessage(jid, { text });
+        const id = result?.key?.id ?? undefined;
+        logEvent('sendMessage', `OK jid=${jid} msgId=${id ?? 'unknown'}`);
+        // Cache successful real phone for future sends
+        if (jid.endsWith('@s.whatsapp.net')) {
+          const realPhone = jid.replace('@s.whatsapp.net', '');
+          if (phone.endsWith('@lid')) this.resolvedLids.set(phone, realPhone);
+          this.resolvedLids.set(realPhone, realPhone);
+        }
+        return id;
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+        logEvent('sendMessage', `FAILED jid=${jid}: ${lastError}`);
+      }
     }
+
+    throw new Error(`Falha ao enviar: ${lastError}`);
   }
 }
